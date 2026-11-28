@@ -2,13 +2,17 @@ import os
 import sys
 import subprocess
 import tempfile
-import shutil
 import streamlit as st
+import numpy as np
+
+try:
+    import soundfile as sf
+except:
+    sf = None
 
 st.set_page_config(page_title="Karaoke Pro AI", layout="wide")
 st.title("🎤 Karaoke Pro AI")
 
-# 左 + 右
 left, right = st.columns([1, 1.2])
 
 with left:
@@ -17,85 +21,84 @@ with left:
     st.write("支持格式：MP3 / WAV / M4A / FLAC")
 
     st.subheader("2. 分离设置")
+    st.info("做卡拉OK，请选 htdemucs，不要选 htdemucs_6s")
     model = st.selectbox("分离模型", ["htdemucs", "htdemucs_ft", "htdemucs_6s"], index=0)
-    shifts = st.slider("Shifts (质量)", 0, 5, 1)
+    shifts = st.slider("Shifts (质量，越大越干净越慢)", 0, 5, 1)
     overlap = st.slider("Overlap", 0.1, 0.9, 0.25)
-    output_format = st.selectbox("输出格式", ["mp3", "wav"])
-
     separate_btn = st.button("🎵 开始分离", type="primary", use_container_width=True)
 
 with right:
     st.subheader("预览与下载")
-    st.info("上传音乐后，点击左侧「开始分离」")
 
 if uploaded is not None and separate_btn:
-    with st.status("正在分离人声与伴奏，请稍等...", expanded=True) as status:
+    with st.status("正在分离，请稍等...", expanded=True) as status:
         tmpdir = tempfile.mkdtemp()
         try:
             input_path = os.path.join(tmpdir, uploaded.name)
             with open(input_path, "wb") as f:
                 f.write(uploaded.getbuffer())
-
             out_dir = os.path.join(tmpdir, "separated")
             os.makedirs(out_dir, exist_ok=True)
 
-            st.write(f"正在使用模型：{model} ...")
-
-            # 重点：用 sys.executable，唔好用 "python"
-            cmd = [
-                sys.executable, "-m", "demucs",
-                "-n", model,
-                "--out", out_dir,
-                "--shifts", str(shifts),
-                "--overlap", str(overlap),
-                input_path
-            ]
+            cmd = [sys.executable, "-m", "demucs", "-n", model, "--out", out_dir, "--shifts", str(shifts), "--overlap", str(overlap), input_path]
             result = subprocess.run(cmd, capture_output=True, text=True)
-
             if result.returncode != 0:
                 st.error("分离失败")
                 st.code(result.stderr[-3000:])
                 status.update(label="分离失败", state="error")
             else:
-                # 找出输出文件夹
                 base_name = os.path.splitext(uploaded.name)[0]
                 song_dir = os.path.join(out_dir, model, base_name)
                 files = os.listdir(song_dir) if os.path.exists(song_dir) else []
-                st.success(f"分离完成！找到文件：{files}")
+                st.success(f"分离完成！文件：{files}")
 
-                # 找出 vocal 和伴奏
-                vocal_file = None
-                accompaniment_file = None
-                for fn in files:
-                    low = fn.lower()
-                    if "vocal" in low and "no_vocal" not in low:
-                        vocal_file = os.path.join(song_dir, fn)
-                    if "no_vocal" in low or "instrumental" in low or "accompaniment" in low:
-                        accompaniment_file = os.path.join(song_dir, fn)
-
-                # 如果 demucs 出的是 drums+bass+other，要合成伴奏就直接用 no_vocals
-                # htdemucs 默认就是 vocals + no_vocals
-                if vocal_file and os.path.exists(vocal_file):
-                    st.subheader("🎤 人声 (Vocal)")
-                    st.audio(vocal_file)
-                    with open(vocal_file, "rb") as f:
-                        st.download_button("下载人声", f, file_name=f"{base_name}_vocal.{output_format}")
-
-                if accompaniment_file and os.path.exists(accompaniment_file):
-                    st.subheader("🎹 伴奏 (Accompaniment)")
-                    st.audio(accompaniment_file)
-                    with open(accompaniment_file, "rb") as f:
-                        st.download_button("下载伴奏", f, file_name=f"{base_name}_accompaniment.{output_format}")
-
-                if not vocal_file and not accompaniment_file:
-                    st.warning("找不到 vocal / no_vocals，请看上面文件列表")
+                def find_file(keywords):
                     for fn in files:
-                        p = os.path.join(song_dir, fn)
-                        st.audio(p)
-                        with open(p, "rb") as f:
-                            st.download_button(f"下载 {fn}", f, file_name=fn)
+                        low = fn.lower()
+                        if all(k in low for k in keywords):
+                            return os.path.join(song_dir, fn)
+                    return None
 
+                vocal_file = find_file(["vocal"])
+                # 优先找 no_vocals
+                acc_file = find_file(["no_vocal"])
+
+                # 如果是 6s，没有 no_vocals，就把其他轨合成为伴奏
+                if not acc_file and model == "htdemucs_6s" and sf is not None:
+                    st.write("正在合成伴奏：鼓 + 贝斯 + 其他 + 钢琴 + 吉他...")
+                    others = []
+                    for fn in files:
+                        if "vocal" not in fn.lower():
+                            p = os.path.join(song_dir, fn)
+                            data, sr = sf.read(p)
+                            others.append(data)
+                    if others:
+                        # 对齐长度
+                        min_len = min([len(x) for x in others])
+                        mix = np.zeros_like(others[0][:min_len])
+                        for d in others:
+                            mix += d[:min_len]
+                        # 防止爆音
+                        mix = mix / max(1.0, np.max(np.abs(mix)) * 1.05)
+                        acc_file = os.path.join(song_dir, "accompaniment_mix.wav")
+                        sf.write(acc_file, mix, sr)
+
+                with right:
+                    if vocal_file:
+                        st.subheader("🎤 1. 人声 - 只有李克勤把声，无音乐")
+                        st.audio(vocal_file)
+                        with open(vocal_file, "rb") as f:
+                            st.download_button("⬇️ 下载人声", f, file_name=f"{base_name}_vocal.wav")
+                    if acc_file:
+                        st.subheader("🎹 2. 伴奏 - 只有音乐，无人声")
+                        st.audio(acc_file)
+                        with open(acc_file, "rb") as f:
+                            st.download_button("⬇️ 下载伴奏", f, file_name=f"{base_name}_accompaniment.wav")
+                    if not vocal_file or not acc_file:
+                        st.warning("未找到完整两轨，请看上面文件列表")
+                        for fn in files:
+                            p = os.path.join(song_dir, fn)
+                            st.audio(p)
                 status.update(label="分离完成！", state="complete")
         except Exception as e:
             st.error(f"出错：{e}")
-            status.update(label="出错", state="error")

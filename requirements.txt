@@ -1,4 +1,4 @@
 streamlit
 demucs
-torch
-torchaudio
+soundfile
+numpy
